@@ -22,10 +22,6 @@ on:
     branches:
       - feature/touchbar-tabs
 
-concurrency:
-  group: macos-build-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   build:
     name: Build Firefox.app (arm64, full source)
