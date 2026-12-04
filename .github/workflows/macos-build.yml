@@ -103,7 +103,7 @@ jobs:
       - name: Bootstrap build dependencies
         run: |
           set -x
-            ./mach bootstrap --application-choice=browser --no-agentic-tools
+            env -u MOZCONFIG ./mach bootstrap --application-choice=browser --no-agentic-tools
 
       - name: Install ccache
         run: |
