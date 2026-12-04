@@ -48,7 +48,7 @@ Step sequence:
 2. **Report runner environment** — `uname`, `sw_vers`, `xcodebuild -version`,
    CPU/RAM, `df -h /` so the log records the exact image used.
 3. **Free disk space** — removes CoreSimulator runtimes, Android SDK, .NET
-   from the image (not needed for this build, ~10–20 GB freed).
+   from the image (~10–20 GB freed).
 4. **Select Python 3.11+** — picks the newest of `python3.13/3.12/3.11`, else
    `brew install python@3.12`; prepends its directory to `$GITHUB_PATH`.
 5. **Cache mach toolchain** — `actions/cache@v4` over `~/.mozbuild` and
@@ -56,8 +56,10 @@ Step sequence:
    `mozbuild-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mach',
    'python/mozboot/**', 'build/moz.configure/**') }}` with a prefix
    `restore-keys` fallback.
-6. **Bootstrap** — `./mach --version` then
-   `./mach bootstrap --no-interactive --application-choice=browser`.
+6. **Bootstrap build dependencies** —
+   `env -u MOZCONFIG ./mach bootstrap --application-choice=browser --no-agentic-tools`.
+   `MOZCONFIG` is unset here because the mozconfig is written afterwards;
+   non-interactivity is inferred from the non-TTY stdin.
 7. **Install ccache** — `brew list ccache || brew install ccache`.
 8. **Write mozconfig** — minimal, written to `$MOZCONFIG`:
    `mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-firefox`,
@@ -81,4 +83,33 @@ Step sequence:
 
 ## 3. Runs
 
-(filled in with the actual run data)
+All runs: https://github.com/Melieahs/firefox/actions/workflows/macos-build.yml
+
+| run | head | result |
+| --- | --- | --- |
+| 47421294369 | 9089c78d (v1) | cancelled after 2 s (macos-14) |
+| 47421550268 | 9089c78d (dispatch) | cancelled after 3 s (macos-14) |
+| 47421645813 | cf859e52 | cancelled after 2 s (macos-14) |
+| 47421782873 | cf859e52 | cancelled after 2 s (macos-14) |
+| 47421942948 | cf859e52 (no concurrency) | cancelled after 2 s (macos-14) |
+| 47422202758 | 7255415b | queued 35 min on macos-13, cancelled |
+| 47428189355 | d3b8b83f | probe: macos-15-intel success; macos-14/15/26 cancelled; macos-13 queued |
+| 47428189233 | d3b8b83f | queued on macos-13, cancelled |
+| 47428490318 | 38f1db28 | failed: `./mach --version` is not a mach flag (exit 2) |
+| 47430227703 | c0ad1c86 | failed: `mach-version` is not a command (exit 1) |
+| 47432458263 | e500c4cf | failed: bootstrap does not take `--no-interactive` (exit 1) |
+| 47435028931 | 7ad0fa03 | failed: `MOZCONFIG` points at a file written later (exit 1) |
+| 47436774004 | 5f66acb8 | **bootstrap passed, building** |
+
+The four workflow failures came from assumptions made against an older
+mach: there is no version flag (`mach --version` and the `mach-version`
+command do not exist), `bootstrap` now infers non-interactivity from the TTY
+(its flags are `--application-choice`, `--no-system-changes`,
+`--no-agentic-tools`), and `MOZCONFIG` must not be exported before the
+mozconfig file exists. Each fix is a one-line workflow change; bootstrap
+now runs to completion (rust, clang and node are fetched into `~/.mozbuild`,
+which the cache step persists for later runs).
+
+## 4. Result
+
+(filled in when the build finishes)
