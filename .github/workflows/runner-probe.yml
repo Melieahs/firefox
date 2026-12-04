@@ -1,0 +1,17 @@
+# TEMPORARY diagnostic: which macOS runner labels are still provisioned.
+# Deleted before hand-off.
+name: runner-probe
+on:
+  push:
+    branches:
+      - feature/touchbar-tabs
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15, macos-26, macos-13]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - run: uname -a && sw_vers && echo PROBE_OK
