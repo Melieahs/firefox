@@ -13,6 +13,8 @@
 const NSTouchBarItemIdentifier kTouchBarBaseIdentifier =
     @"com.mozilla.firefox.touchbar";
 
+@class nsTouchBarScrollViewState;
+
 /**
  * Our TouchBar is its own delegate. This is adequate for our purposes,
  * since the current implementation only defines Touch Bar buttons for the
@@ -38,13 +40,17 @@ const NSTouchBarItemIdentifier kTouchBarBaseIdentifier =
     mappedLayoutItems;
 
 /**
- * Stores buttons displayed in a NSScrollView. They must be stored separately
- * because they are untethered from the nsTouchBar. As such, they
- * cannot be retrieved with [NSTouchBar itemForIdentifier].
+ * Stores the state of every Scroll View displayed in the Touch Bar: its scroll
+ * view, its buttons and the inputs that back them. Scroll View children must be
+ * stored separately because they are untethered from the nsTouchBar. As such,
+ * they cannot be retrieved with [NSTouchBar itemForIdentifier].
+ *
+ * Keeping this state is what allows a Scroll View to be updated incrementally:
+ * a child whose input did not change keeps its button, and therefore its icon.
  */
-@property(strong)
-    NSMutableDictionary<NSTouchBarItemIdentifier, NSCustomTouchBarItem*>*
-        scrollViewButtons;
+@property(strong) NSMutableDictionary<NSTouchBarItemIdentifier,
+                                  nsTouchBarScrollViewState*>*
+    scrollViewStates;
 
 /**
  * Returns an instance of nsTouchBar based on implementation details
@@ -84,10 +90,11 @@ const NSTouchBarItemIdentifier kTouchBarBaseIdentifier =
 - (bool)maybeUpdatePopoverChild:(TouchBarInput*)aInput;
 
 /**
- * Helper function for updateItem. Checks to see if a given input exists within
- * any of this Touch Bar's scroll views and updates it if it exists.
+ * Helper function for updateItem. Updates a child of one of this Touch Bar's
+ * Scroll Views if it displays it. Scroll View children are not items of the
+ * Touch Bar, so they cannot be reached through [NSTouchBar itemForIdentifier].
  */
-- (bool)maybeUpdateScrollViewChild:(TouchBarInput*)aInput;
+- (bool)updateScrollViewChild:(TouchBarInput*)aInput;
 
 /**
  * Helper function for updateItem. Replaces an item in the

@@ -12,6 +12,9 @@ fullscreen = Fullscreen
 touchbar-fullscreen-exit = Exit Fullscreen
 find = Find
 new-tab = New tab
+# Title of the Touch Bar scroll view that lists the open tabs. It is only shown
+# in the Touch Bar customization palette and read by screen readers.
+touchbar-tabs = Open tabs
 add-bookmark = Add bookmark
 reader-view = Reader View
 # Meant to match the string displayed in an empty URL bar.

@@ -242,6 +242,40 @@ You should request approval from UX before changing the default set of inputs.
 If you are interested in adding new features to Firefox's implementation of the
 Touch Bar API, read on!
 
+## Tab list
+
+The default layout of the Touch Bar is a Scroll View listing the open tabs,
+followed by a New Tab button. Every tab is a Button child of the Scroll View,
+with the favicon of the tab and its title, truncated if it is long. The selected
+tab is highlighted with the accent color.
+
+The tab list is populated by the `TabTouchBarList` class in
+`browser/components/touchbar/MacTouchBar.sys.mjs`. It keeps one
+`TouchBarInput` per tab for the lifetime of the tab, keyed by a stable
+identifier of the form `tab-<number>`, and hands them to the native side as the
+children of a single Scroll View input (`tabs-scrollview`). The callback of
+each child only holds the identifier of its tab; it looks the tab up when it is
+invoked and switches to it with `gBrowser.selectedTab`.
+
+A tab change never rebuilds the Touch Bar. Event handlers on the tab container
+mark the list as dirty and a flush then compares the current tabs with what was
+last sent, so that only the children that changed are updated. The flush happens
+in a microtask for the changes the user is expected to see immediately
+(opening, closing and selecting a tab), and after a short delay for events that
+fire in bursts (moving tabs, title and icon changes). Reordering the tabs is
+just a change of the children order. The list follows the window whose Touch Bar
+is in use: activating any browser window marks it as dirty as well.
+
+On the native side, `nsTouchBar` keeps an `nsTouchBarScrollViewState` for every
+Scroll View. The state holds the scroll view, the view that contains the
+buttons, the child inputs and the buttons of each child, so that an update can
+diff the incoming children against the ones that are already displayed: removed
+tabs have their button taken away, new tabs get a new button, and updated tabs
+have the title, the favicon, the enabled state and the highlight of their
+existing button changed in place. An icon is only loaded again when the URL of
+the favicon changed, because loading an icon cancels the load that is in
+flight.
+
 ## Cocoa API
 
 Firefox implements Apple's Touch Bar API in its Widget: Cocoa code with an

@@ -30,6 +30,107 @@ static const uint32_t kInputIconSize = 16;
 // The system default width for Touch Bar inputs is 128px. This is double.
 #define MAIN_BUTTON_WIDTH 256
 
+// The height of a Scroll View, matching the height of the Touch Bar.
+static const CGFloat kScrollViewHeight = 30;
+// The padding on both ends of a Scroll View.
+static const int kScrollViewPadding = 8;
+// How wide a Scroll View may be before its content has to be scrolled. Without
+// a bound, a Scroll View with many children would not leave any room for the
+// items next to it.
+static const CGFloat kScrollViewMaxWidth = 400;
+// Tab buttons are sized after their title so that as many tabs as possible fit
+// in the bar, within bounds that always leave room for a favicon and for a few
+// characters of the title.
+static const CGFloat kTabButtonMinWidth = 88;
+static const CGFloat kTabButtonMaxWidth = 200;
+// The key of the Scroll View that displays the open tabs. Its children are laid
+// out differently from the children of the other Scroll Views.
+static NSString* const kTabsScrollViewKey = @"tabs-scrollview";
+
+/**
+ * The state of one Scroll View displayed by an nsTouchBar.
+ *
+ * nsTouchBarInput wraps each child of a Scroll View. Keeping the same wrapper
+ * for a child across updates is what keeps its icon, and any icon load still in
+ * flight, alive.
+ */
+@interface nsTouchBarScrollViewState : NSObject
+
+/** The scroll view displayed by the Touch Bar item, and its document view. */
+@property(strong) NSScrollView* scrollView;
+@property(strong) NSView* documentView;
+/** Whether this Scroll View displays the open tabs. */
+@property BOOL isTabList;
+/** Identifiers of the children, in display order. */
+@property(strong) NSMutableArray<NSString*>* order;
+/** Child inputs, keyed by identifier. */
+@property(strong) NSMutableDictionary<NSString*, TouchBarInput*>* inputs;
+/** Child items, keyed by identifier. */
+@property(strong) NSMutableDictionary<NSString*, NSCustomTouchBarItem*>* items;
+/** The layout constraints that are currently active on the document view. */
+@property(strong) NSMutableArray<NSLayoutConstraint*>* constraints;
+
+@end
+
+@implementation nsTouchBarScrollViewState
+
+- (instancetype)init {
+  if ((self = [super init])) {
+    _order = [[NSMutableArray alloc] init];
+    _inputs = [[NSMutableDictionary alloc] init];
+    _items = [[NSMutableDictionary alloc] init];
+    _constraints = [[NSMutableArray alloc] init];
+  }
+  return self;
+}
+
+- (void)dealloc {
+  [NSLayoutConstraint deactivateConstraints:_constraints];
+  // Destroy the icon of every child, so that no icon load can complete after
+  // the buttons it would be applied to are gone.
+  for (TouchBarInput* input in [_inputs allValues]) {
+    [input releaseJSObjects];
+  }
+  [_constraints release];
+  [_inputs release];
+  [_items release];
+  [_order release];
+  [_scrollView release];
+  [_documentView release];
+  [super dealloc];
+}
+
+@end
+
+/**
+ * Compares two icon URIs, either of which may be null.
+ */
+static bool IconURIsEqual(nsIURI* aFirst, nsIURI* aSecond) {
+  if (aFirst == aSecond) {
+    return true;
+  }
+  if (!aFirst || !aSecond) {
+    return false;
+  }
+  bool equals = false;
+  return NS_SUCCEEDED(aFirst->Equals(aSecond, &equals)) && equals;
+}
+
+@interface nsTouchBar ()
+
+- (void)removeScrollViewChild:(NSString*)aIdentifier
+                    fromState:(nsTouchBarScrollViewState*)aState;
+- (BOOL)applyInput:(TouchBarInput*)aIncoming
+    toScrollViewChild:(TouchBarInput*)aCached;
+- (void)updateScrollViewButton:(NSCustomTouchBarItem*)aItem
+                     withInput:(TouchBarInput*)aInput
+                    reloadIcon:(BOOL)aReloadIcon;
+- (CGFloat)widthForScrollViewButton:(NSButton*)aButton
+                          isTabList:(BOOL)aIsTabList;
+- (void)layoutScrollView:(nsTouchBarScrollViewState*)aState;
+
+@end
+
 #pragma mark - NSTouchBarDelegate
 
 - (instancetype)init {
@@ -48,7 +149,7 @@ static const uint32_t kInputIconSize = 16;
     self.delegate = self;
     self.mappedLayoutItems = [NSMutableDictionary dictionary];
     self.customizationAllowedItemIdentifiers = @[];
-    self.scrollViewButtons = [NSMutableDictionary dictionary];
+    self.scrollViewStates = [NSMutableDictionary dictionary];
 
     if (!aInputs) {
       // This customization identifier is how users' custom layouts are saved by
@@ -103,17 +204,15 @@ static const uint32_t kInputIconSize = 16;
       [orderedIdentifiers addObject:@"NSTouchBarItemIdentifierFlexibleSpace"];
       self.customizationAllowedItemIdentifiers = orderedIdentifiers;
 
-      NSArray* defaultItemIdentifiers = @[
-        [TouchBarInput nativeIdentifierWithType:@"button" withKey:@"back"],
-        [TouchBarInput nativeIdentifierWithType:@"button" withKey:@"forward"],
-        [TouchBarInput nativeIdentifierWithType:@"button" withKey:@"reload"],
-        [TouchBarInput nativeIdentifierWithType:@"mainButton"
-                                        withKey:@"open-location"],
-        [TouchBarInput nativeIdentifierWithType:@"button" withKey:@"new-tab"],
-        [TouchBarInput shareScrubberIdentifier],
-        [TouchBarInput searchPopoverIdentifier]
-      ];
-      self.defaultItemIdentifiers = defaultItemIdentifiers;
+      // The default layout is the list of open tabs plus a button that opens
+      // a new one. Every other input stays available in the customization
+      // palette.
+      NSString* tabsIdentifier =
+          [TouchBarInput nativeIdentifierWithType:@"scrollView"
+                                          withKey:kTabsScrollViewKey];
+      NSString* newTabIdentifier =
+          [TouchBarInput nativeIdentifierWithType:@"button" withKey:@"new-tab"];
+      self.defaultItemIdentifiers = @[ tabsIdentifier, newTabIdentifier ];
 
       // Pre-warm the Share scrubber icon. The customization palette captures a
       // native item's image when the item is created and does not reflect a
@@ -139,8 +238,9 @@ static const uint32_t kInputIconSize = 16;
 }
 
 - (void)dealloc {
-  [self.scrollViewButtons removeAllObjects];
-  [self.scrollViewButtons release];
+  // Releasing the state of a Scroll View destroys the icons of its children.
+  [self.scrollViewStates removeAllObjects];
+  [self.scrollViewStates release];
   [self.mappedLayoutItems removeAllObjects];
   [self.mappedLayoutItems release];
   [super dealloc];
@@ -215,17 +315,19 @@ static const uint32_t kInputIconSize = 16;
     return false;
   }
 
+  // A child of a Scroll View is not an item of the Touch Bar: it is updated
+  // through the Scroll View that displays it.
+  if ([self updateScrollViewChild:aInput]) {
+    return true;
+  }
+
   NSTouchBarItem* item = [self itemForIdentifier:[aInput nativeIdentifier]];
 
-  // If we can't immediately find item, there are three possibilities:
-  //   * It is a button in a ScrollView, or
+  // If we can't immediately find item, there are two possibilities:
   //   * It is contained within a popover, or
   //   * It simply does not exist.
   // We check for each possibility here.
   if (!self.mappedLayoutItems[[aInput nativeIdentifier]]) {
-    if ([self maybeUpdateScrollViewChild:aInput]) {
-      return true;
-    }
     if ([self maybeUpdatePopoverChild:aInput]) {
       return true;
     }
@@ -281,35 +383,29 @@ static const uint32_t kInputIconSize = 16;
   return false;
 }
 
-- (bool)maybeUpdateScrollViewChild:(TouchBarInput*)aInput {
-  NSCustomTouchBarItem* scrollViewButton =
-      self.scrollViewButtons[[aInput nativeIdentifier]];
-  if (scrollViewButton) {
-    // ScrollView buttons are similar to mainButtons except for their width.
-    [self updateMainButton:scrollViewButton
-            withIdentifier:[aInput nativeIdentifier]];
-    NSButton* button = (NSButton*)scrollViewButton.view;
-    uint32_t buttonSize =
-        MAX(button.attributedTitle.size.width + kInputIconSize + kInputSpacing,
-            kScrollViewButtonWidth);
-    [[button widthAnchor] constraintGreaterThanOrEqualToConstant:buttonSize]
-        .active = YES;
-  }
-  // Updating the TouchBarInput* in the ScrollView's mChildren array.
-  for (NSTouchBarItemIdentifier identifier in self.mappedLayoutItems) {
-    TouchBarInput* potentialScrollView = self.mappedLayoutItems[identifier];
-    if ([potentialScrollView baseType] != TouchBarInputBaseType::kScrollView) {
+- (bool)updateScrollViewChild:(TouchBarInput*)aInput {
+  // The children of a Scroll View are not items of the Touch Bar. They are
+  // displayed by the Scroll View that contains them, so they are updated
+  // through the state that owns them.
+  NSString* identifier = [aInput nativeIdentifier];
+  for (NSTouchBarItemIdentifier stateIdentifier in self.scrollViewStates) {
+    nsTouchBarScrollViewState* state = self.scrollViewStates[stateIdentifier];
+    TouchBarInput* cachedInput = state.inputs[identifier];
+    if (!cachedInput) {
       continue;
     }
-    for (uint32_t i = 0; i < [[potentialScrollView children] count]; ++i) {
-      TouchBarInput* child = [potentialScrollView children][i];
-      if (![[child nativeIdentifier]
-              isEqualToString:[aInput nativeIdentifier]]) {
-        continue;
-      }
-      [[potentialScrollView children] replaceObjectAtIndex:i withObject:aInput];
-      return true;
+    NSCustomTouchBarItem* item = state.items[identifier];
+    if (!item) {
+      return false;
     }
+    // The cached input is the one that owns the icon of the button, so it is
+    // updated in place instead of being replaced: the icon is only loaded again
+    // when the URL of its image changed.
+    BOOL reloadIcon = [self applyInput:aInput toScrollViewChild:cachedInput];
+    [self updateScrollViewButton:item
+                       withInput:cachedInput
+                      reloadIcon:reloadIcon];
+    return true;
   }
   return false;
 }
@@ -341,9 +437,9 @@ static const uint32_t kInputIconSize = 16;
   }
 
   [button setEnabled:![input isDisabled]];
-  if ([input color]) {
-    button.bezelColor = [input color];
-  }
+  // Clear the bezel color when the input no longer has one, so that a button
+  // that was highlighted (e.g. the selected tab) returns to its default bezel.
+  button.bezelColor = [input color];
 
   objc_setAssociatedObject(button, &sIdentifierAssociationKey, aIdentifier,
                            OBJC_ASSOCIATION_RETAIN);
@@ -421,66 +517,240 @@ static const uint32_t kInputIconSize = 16;
     return;
   }
 
-  NSMutableDictionary* constraintViews = [NSMutableDictionary dictionary];
-  NSView* documentView =
-      [[[NSView alloc] initWithFrame:NSZeroRect] autorelease];
-  NSString* layoutFormat = @"H:|-8-";
-  NSSize size = NSMakeSize(kInputSpacing, 30);
-  // Layout strings allow only alphanumeric characters. We will use this
-  // NSCharacterSet to strip illegal characters.
-  NSCharacterSet* charactersToRemove =
-      [[NSCharacterSet alphanumericCharacterSet] invertedSet];
+  nsTouchBarScrollViewState* state = self.scrollViewStates[aIdentifier];
+  if (state && aScrollViewItem.view != state.scrollView) {
+    // The Touch Bar created a new item for this Scroll View, for example while
+    // it is being customized. The buttons of the previous item are about to go
+    // away, so the inputs backing them have to forget their icons first.
+    for (NSString* identifier in [state.inputs allKeys]) {
+      [state.inputs[identifier] releaseJSObjects];
+      [self.mappedLayoutItems removeObjectForKey:identifier];
+    }
+    state = nil;
+  }
+  if (!state) {
+    state = [[[nsTouchBarScrollViewState alloc] init] autorelease];
+    NSString* tabsScrollViewIdentifier =
+        [TouchBarInput nativeIdentifierWithType:@"scrollView"
+                                        withKey:kTabsScrollViewKey];
+    state.isTabList = [aIdentifier isEqualToString:tabsScrollViewIdentifier];
+    NSScrollView* scrollView = [[[NSScrollView alloc]
+        initWithFrame:NSMakeRect(0, 0, kScrollViewMaxWidth,
+                                 kScrollViewHeight)] autorelease];
+    NSView* documentView = [[[NSView alloc]
+        initWithFrame:NSMakeRect(0, 0, kScrollViewMaxWidth,
+                                 kScrollViewHeight)] autorelease];
+    scrollView.documentView = documentView;
+    aScrollViewItem.view = scrollView;
+    state.scrollView = scrollView;
+    state.documentView = documentView;
+    self.scrollViewStates[aIdentifier] = state;
+  }
 
+  NSMutableArray<NSString*>* desiredOrder = [NSMutableArray array];
   for (TouchBarInput* childInput in [input children]) {
     if ([childInput baseType] != TouchBarInputBaseType::kButton) {
       continue;
     }
-    [self replaceMappedLayoutItem:childInput];
-    NSCustomTouchBarItem* newItem = [[NSCustomTouchBarItem alloc]
-        initWithIdentifier:[childInput nativeIdentifier]];
-    NSButton* button = [NSButton buttonWithTitle:[childInput title]
-                                          target:self
-                                          action:@selector(touchBarAction:)];
-    newItem.view = button;
-    // ScrollView buttons are similar to mainButtons except for their width.
-    [self updateMainButton:newItem
-            withIdentifier:[childInput nativeIdentifier]];
-    uint32_t buttonSize =
-        MAX(button.attributedTitle.size.width + kInputIconSize + kInputSpacing,
-            kScrollViewButtonWidth);
-    [[button widthAnchor] constraintGreaterThanOrEqualToConstant:buttonSize]
-        .active = YES;
-
-    self.scrollViewButtons[[childInput nativeIdentifier]] = newItem;
-    [newItem release];
-
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    [documentView addSubview:button];
-    NSString* layoutKey = [[[childInput nativeIdentifier]
-        componentsSeparatedByCharactersInSet:charactersToRemove]
-        componentsJoinedByString:@""];
-
-    // Iteratively create our layout string.
-    layoutFormat = [layoutFormat
-        stringByAppendingString:[NSString
-                                    stringWithFormat:@"[%@]-8-", layoutKey]];
-    [constraintViews setObject:button forKey:layoutKey];
-    size.width += kInputSpacing + buttonSize;
+    [desiredOrder addObject:[childInput nativeIdentifier]];
   }
-  layoutFormat =
-      [layoutFormat stringByAppendingString:[NSString stringWithFormat:@"|"]];
-  NSArray* hConstraints = [NSLayoutConstraint
-      constraintsWithVisualFormat:layoutFormat
-                          options:NSLayoutFormatAlignAllCenterY
-                          metrics:nil
-                            views:constraintViews];
-  NSScrollView* scrollView = [[[NSScrollView alloc]
-      initWithFrame:CGRectMake(0, 0, size.width, size.height)] autorelease];
-  [documentView setFrame:NSMakeRect(0, 0, size.width, size.height)];
-  [NSLayoutConstraint activateConstraints:hConstraints];
-  scrollView.documentView = documentView;
 
-  aScrollViewItem.view = scrollView;
+  // Remove the buttons of the children that are no longer displayed.
+  for (NSString* identifier in [[state.order copy] autorelease]) {
+    if (![desiredOrder containsObject:identifier]) {
+      [self removeScrollViewChild:identifier fromState:state];
+    }
+  }
+
+  // Update the children that are already displayed, and create a button for
+  // every new one. Reusing the input of an existing child keeps its icon, and
+  // any icon load still in flight, alive.
+  for (TouchBarInput* childInput in [input children]) {
+    if ([childInput baseType] != TouchBarInputBaseType::kButton) {
+      continue;
+    }
+    NSString* identifier = [childInput nativeIdentifier];
+    TouchBarInput* cachedInput = state.inputs[identifier];
+    NSCustomTouchBarItem* item = state.items[identifier];
+    BOOL reloadIcon = YES;
+    if (cachedInput && item) {
+      reloadIcon = [self applyInput:childInput toScrollViewChild:cachedInput];
+    } else {
+      NSCustomTouchBarItem* newItem = [[[NSCustomTouchBarItem alloc]
+          initWithIdentifier:identifier] autorelease];
+      newItem.view = [NSButton buttonWithTitle:@""
+                                       target:self
+                                       action:@selector(touchBarAction:)];
+      ((NSButton*)newItem.view).translatesAutoresizingMaskIntoConstraints = NO;
+      state.items[identifier] = newItem;
+      state.inputs[identifier] = childInput;
+      cachedInput = childInput;
+      item = newItem;
+    }
+    self.mappedLayoutItems[identifier] = cachedInput;
+    [self updateScrollViewButton:item
+                       withInput:cachedInput
+                      reloadIcon:reloadIcon];
+  }
+
+  [state.order setArray:desiredOrder];
+  // Adding the views in display order also moves the ones that were already
+  // there, which keeps the buttons in sync with the order of the tabs.
+  for (NSString* identifier in state.order) {
+    NSButton* button = (NSButton*)state.items[identifier].view;
+    if (button) {
+      [state.documentView addSubview:button];
+    }
+  }
+  [self layoutScrollView:state];
+}
+
+- (void)removeScrollViewChild:(NSString*)aIdentifier
+                    fromState:(nsTouchBarScrollViewState*)aState {
+  NSCustomTouchBarItem* item = aState.items[aIdentifier];
+  if (item) {
+    [item.view removeFromSuperview];
+    [aState.items removeObjectForKey:aIdentifier];
+  }
+  // Destroying the icon before the button goes away makes sure that no icon
+  // load can complete against a button that no longer exists.
+  TouchBarInput* input = aState.inputs[aIdentifier];
+  if (input) {
+    [input releaseJSObjects];
+    [aState.inputs removeObjectForKey:aIdentifier];
+  }
+  [aState.order removeObject:aIdentifier];
+  [self.mappedLayoutItems removeObjectForKey:aIdentifier];
+}
+
+- (BOOL)applyInput:(TouchBarInput*)aIncoming
+    toScrollViewChild:(TouchBarInput*)aCached {
+  BOOL imageChanged = !IconURIsEqual([aIncoming imageURI], [aCached imageURI]);
+  if (imageChanged) {
+    [aCached setImageURI:[aIncoming imageURI]];
+  }
+  [aCached setTitle:[aIncoming title]];
+  [aCached setColor:[aIncoming color]];
+  [aCached setDisabled:[aIncoming isDisabled]];
+  [aCached setCallback:[aIncoming callback]];
+  return imageChanged;
+}
+
+- (void)updateScrollViewButton:(NSCustomTouchBarItem*)aItem
+                     withInput:(TouchBarInput*)aInput
+                    reloadIcon:(BOOL)aReloadIcon {
+  NSButton* button = (NSButton*)[aItem view];
+  if (!button || !aInput) {
+    return;
+  }
+
+  button.title = [aInput title] ?: @"";
+  if ([aInput imageURI]) {
+    // Unlike a plain button, a Scroll View child shows its icon next to its
+    // title, and the title is truncated when there is not enough room for it.
+    [button setImagePosition:NSImageLeft];
+    [button setImageHugsTitle:YES];
+    [button setImageScaling:NSImageScaleProportionallyDown];
+    [button setLineBreakMode:NSLineBreakByTruncatingTail];
+  } else {
+    [button setImagePosition:NSNoImage];
+  }
+  [button setEnabled:![aInput isDisabled]];
+  // A nil color restores the default bezel of the button, which is how the
+  // selected tab is shown as unselected again.
+  button.bezelColor = [aInput color];
+  [button setAccessibilityLabel:[aInput title]];
+
+  objc_setAssociatedObject(button, &sIdentifierAssociationKey,
+                           [aInput nativeIdentifier],
+                           OBJC_ASSOCIATION_RETAIN);
+
+  // Loading an icon for an input that did not change would cancel the load that
+  // is already in flight, so only reload an icon that actually changed.
+  if ([aInput imageURI] && (aReloadIcon || !button.image)) {
+    [self loadIconForInput:aInput forItem:aItem];
+  }
+}
+
+- (CGFloat)widthForScrollViewButton:(NSButton*)aButton
+                          isTabList:(BOOL)aIsTabList {
+  if (!aButton) {
+    return kTabButtonMinWidth;
+  }
+  CGFloat titleWidth = aButton.attributedTitle.size.width;
+  if (!aIsTabList) {
+    return MAX(titleWidth + kInputIconSize + kInputSpacing,
+               kScrollViewButtonWidth);
+  }
+  // A tab button is as wide as its favicon and title, but never so narrow that
+  // the icon and a couple of characters do not fit, and never so wide that a
+  // single tab takes up the whole bar.
+  CGFloat buttonWidth =
+      kScrollViewPadding + kInputIconSize + kInputSpacing + titleWidth;
+  return MIN(MAX(buttonWidth, kTabButtonMinWidth), kTabButtonMaxWidth);
+}
+
+- (void)layoutScrollView:(nsTouchBarScrollViewState*)aState {
+  [NSLayoutConstraint deactivateConstraints:aState.constraints];
+  [aState.constraints removeAllObjects];
+
+  NSMutableDictionary* views = [NSMutableDictionary dictionary];
+  NSMutableDictionary* metrics = [NSMutableDictionary dictionary];
+  NSMutableString* layoutFormat =
+      [NSMutableString stringWithFormat:@"H:|-%d-", kScrollViewPadding];
+  CGFloat totalWidth = kScrollViewPadding * 2;
+  NSUInteger index = 0;
+
+  for (NSString* identifier in aState.order) {
+    NSButton* button = (NSButton*)aState.items[identifier].view;
+    if (!button) {
+      continue;
+    }
+    NSString* viewKey =
+        [NSString stringWithFormat:@"v%lu", (unsigned long)index];
+    NSString* metricKey = [viewKey stringByAppendingString:@"Width"];
+    CGFloat buttonWidth = [self widthForScrollViewButton:button
+                                               isTabList:aState.isTabList];
+    views[viewKey] = button;
+    metrics[metricKey] = @(buttonWidth);
+    [layoutFormat appendFormat:@"[%@(%@)]-%d-", viewKey, metricKey,
+                              (int)kInputSpacing];
+    totalWidth += buttonWidth + kInputSpacing;
+    ++index;
+  }
+
+  if (index) {
+    [layoutFormat appendString:@"|"];
+    NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray array];
+    NSLayoutFormatOptions options = NSLayoutFormatAlignAllCenterY;
+    [constraints
+        addObjectsFromArray:
+            [NSLayoutConstraint constraintsWithVisualFormat:layoutFormat
+                                                    options:options
+                                                    metrics:metrics
+                                                      views:views]];
+    // The horizontal constraints leave the vertical position of the buttons
+    // open, so pin the first one to the top of the document view. Every other
+    // button is aligned with it.
+    [constraints
+        addObjectsFromArray:
+            [NSLayoutConstraint
+                constraintsWithVisualFormat:@"V:|-0-[v0]"
+                                    options:0
+                                    metrics:nil
+                                      views:@{@"v0" : views[@"v0"]}]];
+    [NSLayoutConstraint activateConstraints:constraints];
+    [aState.constraints setArray:constraints];
+  }
+
+  // The document view is as wide as its content so that the buttons can be
+  // scrolled through, while the scroll view itself is bounded so that the Touch
+  // Bar can lay out the items next to it.
+  [aState.documentView
+      setFrame:NSMakeRect(0, 0, totalWidth, kScrollViewHeight)];
+  [aState.scrollView
+      setFrame:NSMakeRect(0, 0, MIN(totalWidth, kScrollViewMaxWidth),
+                          kScrollViewHeight)];
 }
 
 - (void)updateLabel:(NSTextField*)aLabel
@@ -574,6 +844,15 @@ static const uint32_t kInputIconSize = 16;
 
 - (void)releaseJSObjects {
   mTouchBarHelper = nil;
+
+  // Scroll View children are not items of the Touch Bar, so they are not part
+  // of mappedLayoutItems. Their icons are destroyed here as well.
+  for (NSTouchBarItemIdentifier stateIdentifier in self.scrollViewStates) {
+    nsTouchBarScrollViewState* state = self.scrollViewStates[stateIdentifier];
+    for (TouchBarInput* childInput in [state.inputs allValues]) {
+      [childInput releaseJSObjects];
+    }
+  }
 
   for (NSTouchBarItemIdentifier identifier in self.mappedLayoutItems) {
     TouchBarInput* input = self.mappedLayoutItems[identifier];

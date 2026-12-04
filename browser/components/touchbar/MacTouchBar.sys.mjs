@@ -70,10 +70,63 @@ const kInputTypes = {
   SCRUBBER: "scrubber",
 };
 
+// The key of the Scroll View input that lists the tabs of the top window.
+const kTabsScrollViewKey = "tabs-scrollview";
+// Fluent key for the label of that input in the Touch Bar customization
+// palette.
+const kTabsScrollViewTitle = "touchbar-tabs";
+// Prefix of the identifier of the input representing one tab. Identifiers
+// must not contain a period: nsTouchBar builds native identifiers from the
+// type and the key with -stringByAppendingPathExtension:.
+const kTabInputPrefix = "tab-";
+// Bezel colour of the selected tab. Selection is conveyed by the bezel colour
+// alone; unselected tabs keep the default bezel.
+const kSelectedTabColor = "0A84FF";
+// Longest title sent to the Touch Bar. The native side also caps the width of
+// a tab button, so a long title must not be able to widen it.
+const kMaxTabTitleLength = 40;
+// Drawn for tabs that do not have a usable icon yet.
+const kDefaultFavicon = "chrome://global/skin/icons/defaultFavicon.svg";
+// Icons in these schemes are decoded in the parent process, which is what
+// nsTouchBarInputIcon uses (IconLoader with aIsInternalIcon). moz-remote-image:
+// URLs need a content process to be decoded, so they are skipped in favour of
+// browser.mIconURL, which keeps the underlying data: URI of an SVG icon.
+const kLoadableIconSchemes = [
+  "chrome:",
+  "about:",
+  "resource:",
+  "data:",
+  "file:",
+];
+// Events that change which tabs exist, their order, or what they show.
+const kTabEvents = [
+  "TabOpen",
+  "TabClose",
+  "TabSelect",
+  "TabMove",
+  "TabAttrModified",
+  "TabHide",
+  "TabShow",
+];
+// TabMove and TabAttrModified fire in bursts (dragging a tab, pages changing
+// their title); their updates are coalesced over these windows. Every other
+// event is flushed in a microtask, i.e. within the current frame.
+const kTabMoveFlushDelay = 150;
+const kTabAttrModifiedFlushDelay = 250;
+
 /**
  * An object containing all implemented TouchBarInput objects.
  */
 var gBuiltInInputs = {
+  // The live list of tabs. Its children (one button per tab) are generated at
+  // runtime by TabTouchBarList, since they depend on the tabs of the top
+  // window, so this only declares the container.
+  TabsScrollView: {
+    key: kTabsScrollViewKey,
+    title: kTabsScrollViewTitle,
+    type: kInputTypes.SCROLLVIEW,
+    children: [],
+  },
   Back: {
     title: "back",
     image: "chrome://browser/skin/back.svg",
@@ -231,7 +284,511 @@ const kHelperObservers = new Set([
   "intl:app-locales-changed",
   "urlbar-focus",
   "urlbar-blur",
+  "browser-delayed-startup-finished",
 ]);
+
+/**
+ * @param {Array} aFirst
+ * @param {Array} aSecond
+ * @returns {boolean} Whether the two arrays hold the same strings in the same
+ *          order.
+ */
+function sameOrder(aFirst, aSecond) {
+  if (aFirst.length != aSecond.length) {
+    return false;
+  }
+  return aFirst.every((value, index) => value === aSecond[index]);
+}
+
+/**
+ * Maintains the tab list Scroll View, the row of buttons in the Touch Bar that
+ * represents the tabs of the top browser window.
+ *
+ * Every tab gets one button whose identifier (`tab-<n>`) is stable for as long
+ * as the tab exists. The list is reconciled against gBrowser.tabs rather than
+ * patched from individual tab events: the events only decide when a reconcile
+ * runs. A reconcile compares the state of every visible tab with what was last
+ * sent and only sends the children when something changed; nsTouchBar then
+ * diffs those children against the buttons it already has. An unchanged tab
+ * therefore costs one comparison in JS and no native work.
+ */
+class TabTouchBarList {
+  constructor() {
+    // The window whose tabs are displayed, and its tab container.
+    this._window = null;
+    this._tabContainer = null;
+    // Browser windows whose activation is watched, so that the list follows the
+    // Touch Bar that is in use.
+    this._trackedWindows = new Set();
+
+    this._timerWindow = null;
+    this._flushTimer = null;
+    this._refreshQueued = false;
+    this._destroyed = false;
+    // Set when the native side may no longer have our children, e.g. after the
+    // Touch Bar was rebuilt for another window.
+    this._forceUpdate = true;
+
+    // Tab <-> identifier bookkeeping. Touch Bar callbacks receive the
+    // identifier; these maps are how a callback finds its tab again.
+    this._tabToId = new Map();
+    this._idToTab = new Map();
+    this._idToInput = new Map();
+    this._imageById = new Map();
+    this._order = [];
+    this._nextSeq = 0;
+
+    this._parentInput = new TouchBarInput({
+      key: kTabsScrollViewKey,
+      title: kTabsScrollViewTitle,
+      type: kInputTypes.SCROLLVIEW,
+      children: [],
+    });
+
+    this._onTabEvent = this._onTabEvent.bind(this);
+    this._onWindowFocus = this._onWindowFocus.bind(this);
+    this._onWindowUnload = this._onWindowUnload.bind(this);
+
+    this._localizeTitle();
+  }
+
+  /**
+   * The Scroll View input that is handed to nsTouchBar. Its children are the
+   * tab buttons, in tab order.
+   */
+  get parentInput() {
+    return this._parentInput;
+  }
+
+  /**
+   * Schedules a reconcile for the end of the current task, so that a burst of
+   * events (e.g. restoring a session) results in a single update. Used for the
+   * changes the user is expected to see right away.
+   */
+  scheduleRefresh() {
+    if (this._destroyed) {
+      return;
+    }
+    // A queued refresh reads the current state itself, so a pending timer
+    // would only repeat that work.
+    this._clearFlushTimer();
+    if (this._refreshQueued) {
+      return;
+    }
+    this._refreshQueued = true;
+    Promise.resolve().then(() => {
+      this._refreshQueued = false;
+      if (!this._destroyed) {
+        this._flush();
+      }
+    });
+  }
+
+  /**
+   * Reconciles the tab list with the current window right away, without calling
+   * into the native side. Used when the Touch Bar is being built: the children
+   * have to be in place before nsTouchBar reads them.
+   */
+  refreshNow() {
+    if (this._destroyed) {
+      return;
+    }
+    let win = TouchBarHelper.window;
+    if (!win || !win.gBrowser || !this._attachWindow(win)) {
+      return;
+    }
+    this._reconcile(win.gBrowser);
+  }
+
+  /**
+   * Called when a browser window finished starting up.
+   *
+   * @param {Window} aWindow
+   *        The window that fired browser-delayed-startup-finished.
+   */
+  onWindowReady(aWindow) {
+    if (!aWindow || !aWindow.gBrowser) {
+      return;
+    }
+    this._trackWindow(aWindow);
+    this.scheduleRefresh();
+  }
+
+  /**
+   * Called when the application locales changed. The Scroll View title is a
+   * localized string, which has to be fetched again.
+   */
+  onLocaleChanged() {
+    this._parentInput.title = "";
+    this._localizeTitle();
+    this._forceUpdate = true;
+    this.scheduleRefresh();
+  }
+
+  destroy() {
+    this._destroyed = true;
+    this._detachWindow();
+    for (let window of this._trackedWindows) {
+      window.removeEventListener("unload", this._onWindowUnload);
+      window.removeEventListener("focus", this._onWindowFocus);
+      window.removeEventListener("activate", this._onWindowFocus);
+    }
+    this._trackedWindows.clear();
+  }
+
+  /**
+   * Fetches the localized label used for this input in the Touch Bar
+   * customization palette.
+   */
+  _localizeTitle() {
+    helperProto._l10n.formatValue(kTabsScrollViewTitle).then(
+      title => {
+        if (!title || this._destroyed) {
+          return;
+        }
+        localizedStrings[kTabsScrollViewTitle] = title;
+        if (this._parentInput.title != title) {
+          this._parentInput.title = title;
+          this._forceUpdate = true;
+          this.scheduleRefresh();
+        }
+      },
+      () => {
+        // Localization failures are not fatal; the label just stays empty.
+      }
+    );
+  }
+
+  /**
+   * Coalesces an update into at most one flush per aDelay milliseconds. Used
+   * for events that fire in bursts and are not immediately visible.
+   *
+   * @param {number} aDelay
+   *        The coalescing window, in milliseconds.
+   */
+  _scheduleFlush(aDelay) {
+    if (this._destroyed || this._refreshQueued || this._flushTimer) {
+      return;
+    }
+    let win = this._window;
+    if (!win) {
+      return;
+    }
+    this._timerWindow = win;
+    this._flushTimer = win.setTimeout(() => {
+      this._flushTimer = null;
+      this._timerWindow = null;
+      if (!this._destroyed) {
+        this._flush();
+      }
+    }, aDelay);
+  }
+
+  _clearFlushTimer() {
+    if (this._flushTimer === null) {
+      return;
+    }
+    this._timerWindow?.clearTimeout(this._flushTimer);
+    this._flushTimer = null;
+    this._timerWindow = null;
+  }
+
+  _onTabEvent(event) {
+    switch (event.type) {
+      case "TabMove":
+        // Fires for every step while a tab is dragged.
+        this._scheduleFlush(kTabMoveFlushDelay);
+        break;
+      case "TabHide":
+      case "TabShow":
+        this._scheduleFlush(kTabAttrModifiedFlushDelay);
+        break;
+      case "TabAttrModified": {
+        // Only the attributes that are displayed matter.
+        let changed = event.detail?.changed;
+        if (
+          Array.isArray(changed) &&
+          !changed.some(attr => ["label", "image", "selected"].includes(attr))
+        ) {
+          return;
+        }
+        this._scheduleFlush(kTabAttrModifiedFlushDelay);
+        break;
+      }
+      default:
+        // TabOpen, TabClose and TabSelect: the user is looking at the result.
+        this.scheduleRefresh();
+    }
+  }
+
+  _onWindowFocus() {
+    // The top window may have changed, and the Touch Bar follows it, so the
+    // window that was activated has to be read again.
+    this.scheduleRefresh();
+  }
+
+  _onWindowUnload(event) {
+    let window = event.currentTarget;
+    this._trackedWindows.delete(window);
+    if (window == this._window) {
+      this._detachWindow();
+    }
+  }
+
+  /**
+   * Watches a browser window for activation and for closing, unless that is
+   * already the case. Every window is watched, because the Touch Bar of the
+   * window that is activated next has to show the tabs of that window.
+   *
+   * @param {Window} aWindow
+   */
+  _trackWindow(aWindow) {
+    if (!aWindow?.gBrowser || this._trackedWindows.has(aWindow)) {
+      return;
+    }
+    this._trackedWindows.add(aWindow);
+    aWindow.addEventListener("unload", this._onWindowUnload);
+    aWindow.addEventListener("focus", this._onWindowFocus);
+    aWindow.addEventListener("activate", this._onWindowFocus);
+  }
+
+  /**
+   * Starts listening to the tabs of aWindow, unless that is already the case.
+   *
+   * @param {Window} aWindow
+   * @returns {boolean} Whether the window can be attached to.
+   */
+  _attachWindow(aWindow) {
+    let tabContainer = aWindow.gBrowser?.tabContainer;
+    if (!tabContainer) {
+      return false;
+    }
+    if (aWindow == this._window && tabContainer == this._tabContainer) {
+      return true;
+    }
+
+    this._detachWindow();
+    this._window = aWindow;
+    this._tabContainer = tabContainer;
+    for (let type of kTabEvents) {
+      tabContainer.addEventListener(type, this._onTabEvent);
+    }
+    this._trackWindow(aWindow);
+    this._forceUpdate = true;
+    return true;
+  }
+
+  /**
+   * Stops listening to the current window and forgets its tabs. Identifiers are
+   * never reused, so a native button left over from this window can never
+   * resolve to a tab that is created later.
+   */
+  _detachWindow() {
+    this._clearFlushTimer();
+    if (this._tabContainer) {
+      for (let type of kTabEvents) {
+        this._tabContainer.removeEventListener(type, this._onTabEvent);
+      }
+    }
+    // The window listeners stay in place: the window may be activated again
+    // later, and they are removed when it closes.
+    this._window = null;
+    this._tabContainer = null;
+    this._tabToId.clear();
+    this._idToTab.clear();
+    this._idToInput.clear();
+    this._imageById.clear();
+    this._order = [];
+    this._parentInput.children = [];
+  }
+
+  /**
+   * Reconciles the tab list with gBrowser.tabs and hands it to nsTouchBar.
+   */
+  _flush() {
+    if (this._destroyed) {
+      return;
+    }
+    let win = TouchBarHelper.window;
+    if (!win || !win.gBrowser) {
+      this._detachWindow();
+      return;
+    }
+    if (!this._attachWindow(win)) {
+      return;
+    }
+
+    let changed = this._reconcile(win.gBrowser);
+    let baseWindow = TouchBarHelper.baseWindow;
+    if (!baseWindow || (!changed && !this._forceUpdate)) {
+      return;
+    }
+    this._forceUpdate = false;
+    lazy.touchBarUpdater.updateTouchBarInputs(baseWindow, [this._parentInput]);
+  }
+
+  /**
+   * Brings the children of the Scroll View in line with the current tabs.
+   *
+   * @param {MozTabbrowser} aTabbrowser
+   * @returns {boolean} Whether anything the Touch Bar displays changed.
+   */
+  _reconcile(aTabbrowser) {
+    let changed = false;
+    let children = [];
+    let order = [];
+    let live = new Set();
+
+    for (let tab of aTabbrowser.tabs) {
+      // A closing tab is still in gBrowser.tabs while TabClose is dispatched.
+      if (tab.closing || tab.hidden || !tab.isConnected) {
+        continue;
+      }
+      let id = this._tabToId.get(tab);
+      if (!id) {
+        id = kTabInputPrefix + this._nextSeq++;
+        this._tabToId.set(tab, id);
+        this._idToTab.set(id, tab);
+        this._idToInput.set(id, this._createTabInput(id));
+        changed = true;
+      }
+      let input = this._idToInput.get(id);
+      changed = this._updateTabInput(input, id, tab) || changed;
+      order.push(id);
+      children.push(input);
+      live.add(id);
+    }
+
+    // Closed tabs: drop every reference so that no callback can reach them.
+    for (let [id, tab] of this._idToTab) {
+      if (live.has(id)) {
+        continue;
+      }
+      this._idToTab.delete(id);
+      this._tabToId.delete(tab);
+      this._idToInput.delete(id);
+      this._imageById.delete(id);
+      changed = true;
+    }
+
+    if (!sameOrder(this._order, order)) {
+      changed = true;
+    }
+    this._order = order;
+    this._parentInput.children = children;
+    return changed;
+  }
+
+  /**
+   * Creates the button input for a tab that was not displayed before.
+   *
+   * @param {string} aId
+   *        The identifier of the tab.
+   * @returns {TouchBarInput}
+   */
+  _createTabInput(aId) {
+    let input = new TouchBarInput({
+      key: aId,
+      image: kDefaultFavicon,
+      type: `${kInputTypes.SCROLLVIEW}-${kInputTypes.BUTTON}`,
+    });
+    // The callback captures the identifier only. The tab is looked up when the
+    // button is touched, so a tab that went away meanwhile is harmless.
+    input.callback = () => this._activateTab(aId);
+    return input;
+  }
+
+  /**
+   * Updates one tab button from its tab.
+   *
+   * @param {TouchBarInput} aInput
+   * @param {string} aId
+   * @param {MozTabbrowserTab} aTab
+   * @returns {boolean} Whether the input changed.
+   */
+  _updateTabInput(aInput, aId, aTab) {
+    let changed = false;
+
+    let title = this._tabTitle(aTab);
+    if (aInput.title != title) {
+      aInput.title = title;
+      changed = true;
+    }
+
+    let image = this._tabImage(aTab);
+    if (this._imageById.get(aId) != image) {
+      this._imageById.set(aId, image);
+      aInput.image = image;
+      changed = true;
+    }
+
+    // The selected tab is highlighted with the accent colour, every other tab
+    // keeps the default bezel.
+    let color = aTab.selected ? kSelectedTabColor : "";
+    if (aInput.color != hexToInt(color)) {
+      aInput.color = color;
+      changed = true;
+    }
+
+    return changed;
+  }
+
+  /**
+   * @param {MozTabbrowserTab} aTab
+   * @returns {string} The title to display, shortened for the Touch Bar.
+   */
+  _tabTitle(aTab) {
+    let title = (aTab.label || "").replace(/\s+/gu, " ").trim();
+    if (!title) {
+      return "";
+    }
+    if (title.length > kMaxTabTitleLength) {
+      title = title.slice(0, kMaxTabTitleLength).trimEnd() + "\u2026";
+    }
+    return title;
+  }
+
+  /**
+   * @param {MozTabbrowserTab} aTab
+   * @returns {string} A URL for the tab icon that the parent process can
+   *          decode, falling back to the generic favicon.
+   */
+  _tabImage(aTab) {
+    let browser = aTab.linkedBrowser;
+    for (let url of [aTab.getAttribute("image"), browser?.mIconURL]) {
+      if (url && kLoadableIconSchemes.some(scheme => url.startsWith(scheme))) {
+        return url;
+      }
+    }
+    return kDefaultFavicon;
+  }
+
+  /**
+   * Selects the tab a Touch Bar button stands for, if it still exists.
+   *
+   * @param {string} aId
+   *        The identifier of the tab.
+   */
+  _activateTab(aId) {
+    let tab = this._idToTab.get(aId);
+    if (!tab) {
+      return;
+    }
+    let tabbrowser = tab.ownerGlobal?.gBrowser;
+    // The tab may have been closed, hidden or adopted by another window since
+    // the button was created.
+    if (!tabbrowser || tab.closing || tab.hidden || !tab.isConnected) {
+      return;
+    }
+    if (
+      !tab.linkedBrowser ||
+      tabbrowser.getTabForBrowser(tab.linkedBrowser) != tab
+    ) {
+      return;
+    }
+    tabbrowser.selectedTab = tab;
+  }
+}
 
 /**
  * JS-implemented TouchBarHelper class.
@@ -246,11 +803,19 @@ export class TouchBarHelper {
     // created/destroyed for the urlbar-focus/blur events.
     this._searchPopover = this.getTouchBarInput("SearchPopover");
 
+    // The tab list is not rebuilt for every update: it keeps the inputs of the
+    // tabs it already displayed so that nsTouchBar can update them in place.
+    this._tabList = new TabTouchBarList();
+
     this._inputsNotUpdated = new Set();
   }
 
   destructor() {
     this._searchPopover = null;
+    if (this._tabList) {
+      this._tabList.destroy();
+      this._tabList = null;
+    }
     for (let topic of kHelperObservers) {
       Services.obs.removeObserver(this, topic);
     }
@@ -307,6 +872,9 @@ export class TouchBarHelper {
       layoutItems.appendElement(input);
     }
 
+    // New tabs may have been opened while the bar was being built.
+    this._tabList?.scheduleRefresh();
+
     return layoutItems;
   }
 
@@ -354,6 +922,13 @@ export class TouchBarHelper {
   getTouchBarInput(inputName) {
     if (inputName == "SearchPopover" && this._searchPopover) {
       return this._searchPopover;
+    }
+
+    // The tab list keeps one input per tab for the lifetime of the tab, so it
+    // hands out the same object on every call.
+    if (inputName == "TabsScrollView" && this._tabList) {
+      this._tabList.refreshNow();
+      return this._tabList.parentInput;
     }
 
     if (!inputName || !gBuiltInInputs.hasOwnProperty(inputName)) {
@@ -453,6 +1028,9 @@ export class TouchBarHelper {
 
   observe(subject, topic, data) {
     switch (topic) {
+      case "browser-delayed-startup-finished":
+        this._tabList?.onWindowReady(subject);
+        break;
       case "touchbar-location-change": {
         let updatedInputs = ["Back", "Forward"];
         gBuiltInInputs.Back.disabled =
@@ -520,6 +1098,7 @@ export class TouchBarHelper {
       case "intl:app-locales-changed":
         this._searchPopover = null;
         localizedStrings = {};
+        this._tabList?.onLocaleChanged();
 
         // This event can fire before this._l10n updates to switch languages,
         // so all the new translations are in the old language. To avoid this,
@@ -628,7 +1207,7 @@ export class TouchBarInput {
     return this._color;
   }
   set color(color) {
-    this._color = this.hexToInt(color);
+    this._color = hexToInt(color);
   }
   get disabled() {
     return this._disabled || false;
@@ -647,6 +1226,13 @@ export class TouchBarInput {
       children.appendElement(child);
     }
     return children;
+  }
+  set children(children) {
+    // Replaces the children with already initialized inputs. Unlike the
+    // `children` constructor property, which describes new children, this is
+    // used to push the current state of an input whose children change at
+    // runtime (see TabTouchBarList).
+    this._children = children;
   }
 
   /**
