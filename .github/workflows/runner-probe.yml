@@ -1,0 +1,19 @@
+# TEMPORARY diagnostic workflow: determine which GitHub-hosted macOS runner
+# labels are actually provisioned for this fork. Deleted before hand-off.
+name: runner-probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Probe
+        run: |
+          uname -m
+          sw_vers
+          echo PROBE_OK
