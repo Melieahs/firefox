@@ -103,8 +103,7 @@ jobs:
       - name: Bootstrap build dependencies
         run: |
           set -x
-          ./mach mach-version
-          ./mach bootstrap --no-interactive --application-choice=browser
+            ./mach bootstrap --no-interactive --application-choice=browser
 
       - name: Install ccache
         run: |
