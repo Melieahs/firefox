@@ -6,14 +6,17 @@
 # browser/components/touchbar, so the artifact would not contain the feature
 # that is being validated.
 #
-# Runner: macos-13 (x86_64, Intel, 4 vCPU / 14 GB RAM / ~14 GB free disk).
-# macos-14 (Apple Silicon / arm64) was tried first and is DISABLED for this
-# account: every macos-14 job is cancelled by GitHub within ~2 s with no
-# runner allocated (runner_name empty), while macos-13 and ubuntu-latest
-# jobs on the same workflow run normally -- verified with a dedicated probe
-# workflow, see docs/touchbar-tabs/build.md. x86_64 is the architecture the
-# Touch Bar hardware shipped on (Intel MacBook Pro) and the build also runs
-# on Apple Silicon via Rosetta.
+# Runner: macos-15-intel (x86_64, macOS 15 + Xcode 16 image).
+# Label probe for this account (results in docs/touchbar-tabs/build.md):
+#   ubuntu-latest  -> success
+#   macos-15-intel -> success (used here)
+#   macos-14 / macos-15 / macos-26 (arm64) -> cancelled after ~2 s by GitHub
+#                     with no runner allocated (runner_name empty)
+#   macos-13       -> queued forever (Intel image retired upstream)
+# arm64 macOS runners are therefore not provisioned for this account and the
+# old Intel label is gone; macos-15-intel is the only working macOS label.
+# x86_64 is also the architecture the Touch Bar shipped on (Intel MacBook
+# Pro), and the built app runs on Apple Silicon through Rosetta.
 #
 # Policy note: upstream .github/workflows changes require Mozilla approval;
 # this file only exists on the fork branch that is being built.
@@ -28,7 +31,7 @@ on:
 jobs:
   build:
     name: Build Firefox.app (x86_64, full source)
-    runs-on: macos-13
+    runs-on: macos-15-intel
     timeout-minutes: 360
     env:
       MOZ_OBJDIR: obj-firefox
@@ -100,7 +103,7 @@ jobs:
       - name: Bootstrap build dependencies
         run: |
           set -x
-          ./mach --version
+          ./mach mach-version
           ./mach bootstrap --no-interactive --application-choice=browser
 
       - name: Install ccache
