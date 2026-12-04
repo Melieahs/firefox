@@ -1,0 +1,196 @@
+# Full-source macOS build for the Touch Bar tab-list feature branch.
+#
+# DO NOT convert this workflow to an artifact build. --enable-artifact-builds
+# only downloads prebuilt binaries from Mozilla; it would skip compiling
+# widget/cocoa/*.mm (nsTouchBar.mm and friends) and the JavaScript under
+# browser/components/touchbar, so the artifact would not contain the feature
+# that is being validated.
+#
+# Runner: macos-14 = Apple Silicon (arm64, M1, 3 vCPU / 7 GB RAM / ~14 GB free
+# disk). That is the closest match to the target hardware for this feature and
+# Firefox builds natively for aarch64-apple-darwin on it. Fallback: macos-13
+# (x86_64) -- change `runs-on` below and rename the artifact suffix to x86_64;
+# every other step stays identical.
+#
+# Policy note: upstream .github/workflows changes require Mozilla approval;
+# this file only exists on the fork branch that is being built.
+name: macOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/touchbar-tabs
+
+concurrency:
+  group: macos-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Firefox.app (arm64, full source)
+    runs-on: macos-14
+    timeout-minutes: 360
+    env:
+      MOZ_OBJDIR: obj-firefox
+      MOZCONFIG: ${{ github.workspace }}/mozconfig
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Report runner environment
+        run: |
+          set -x
+          uname -m
+          sw_vers
+          xcodebuild -version || true
+          xcrun --show-sdk-version || true
+          sysctl -n hw.ncpu hw.memsize
+          df -h /
+          which python3 || true
+          python3 --version || true
+
+      - name: Free disk space
+        run: |
+          set -x
+          df -h /
+          # macOS hosted runners start with ~14 GB free; a full Firefox
+          # object directory is 8-12 GB. Reclaim the simulator, Android and
+          # dotnet images which a browser build never uses.
+          sudo rm -rf ~/Library/Developer/CoreSimulator/Caches
+          sudo rm -rf ~/Library/Developer/CoreSimulator/Devices
+          sudo rm -rf ~/Library/Android
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/local/share/dotnet
+          df -h /
+
+      - name: Select Python 3.11+
+        run: |
+          set -eu
+          # /usr/bin/python3 on macOS runners is 3.9 (Xcode CLT) and mach
+          # rejects it. Prefer the newest Homebrew Python and put it on PATH.
+          selected=''
+          for v in 3.13 3.12 3.11; do
+            if command -v "python$v" >/dev/null 2>&1; then
+              selected="$(command -v python$v)"
+              break
+            fi
+          done
+          if [ -z "$selected" ]; then
+            brew install python@3.12
+            selected="$(command -v python3.12)"
+          fi
+          echo "Using $selected"
+          "$selected" -c 'import sys; assert sys.version_info >= (3, 11), sys.version'
+          dirname "$selected" >> "$GITHUB_PATH"
+
+      - name: Cache mach toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.mozbuild
+            ~/Library/Caches/ccache
+          key: mozbuild-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mach', 'python/mozboot/**', 'build/moz.configure/**') }}
+          restore-keys: |
+            mozbuild-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Bootstrap build dependencies
+        run: |
+          set -x
+          ./mach --version
+          ./mach bootstrap --no-interactive --application-choice=browser
+
+      - name: Install ccache
+        run: |
+          brew list ccache >/dev/null 2>&1 || brew install ccache
+
+      - name: Write mozconfig
+        run: |
+          set -eu
+          cat > mozconfig <<'EOF'
+          # Full source build of the browser application.
+          mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-firefox
+
+          ac_add_options --enable-application=browser
+
+          # --enable-artifact-builds is deliberately NOT used: it downloads
+          # prebuilt binaries and would not compile this branch's .mm files.
+          ac_add_options --enable-optimize
+          ac_add_options --disable-debug
+          ac_add_options --disable-tests
+          ac_add_options --disable-crashreporter
+          EOF
+          ccache_bin="$(brew --prefix ccache 2>/dev/null || true)/bin/ccache"
+          if [ -x "$ccache_bin" ]; then
+            echo "ac_add_options --with-ccache=$ccache_bin" >> mozconfig
+          fi
+          echo '--- mozconfig ---'
+          cat mozconfig
+
+      - name: Build
+        run: |
+          set -o pipefail
+          mkdir -p "$MOZ_OBJDIR"
+          ./mach build 2>&1 | tee "$MOZ_OBJDIR/build.log"
+
+      - name: Package
+        run: |
+          set -o pipefail
+          ./mach package 2>&1 | tee "$MOZ_OBJDIR/package.log"
+          ls -lh "$MOZ_OBJDIR/dist" || true
+
+      - name: Archive Firefox.app
+        run: |
+          set -eu
+          cd "$MOZ_OBJDIR/dist"
+          if [ -d Firefox.app ]; then
+            app=Firefox.app
+          elif [ -d Nightly.app ]; then
+            app=Nightly.app
+          else
+            app="$(ls -d ./*.app | grep -vi crashreporter | head -n 1)"
+          fi
+          echo "Packaging $app"
+          zip -qry --symlinks firefox-macos-arm64.zip "$app"
+          ls -lh ./*.zip ./*.dmg 2>/dev/null || true
+          shasum -a 256 ./*.zip | tee firefox-macos-arm64.zip.sha256
+          df -h /
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefox-macos-arm64-${{ github.sha }}
+          path: |
+            ${{ env.MOZ_OBJDIR }}/dist/*.zip
+            ${{ env.MOZ_OBJDIR }}/dist/*.dmg
+            ${{ env.MOZ_OBJDIR }}/dist/*.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-logs-${{ github.sha }}
+          path: |
+            ${{ env.MOZ_OBJDIR }}/build.log
+            ${{ env.MOZ_OBJDIR }}/package.log
+            ${{ env.MOZ_OBJDIR }}/config.log
+            ${{ env.MOZCONFIG }}
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Show failure tail
+        if: failure()
+        run: |
+          for f in "$MOZ_OBJDIR/build.log" "$MOZ_OBJDIR/config.log"; do
+            if [ -f "$f" ]; then
+              echo "===== tail -n 200 $f"
+              tail -n 200 "$f"
+            fi
+          done
