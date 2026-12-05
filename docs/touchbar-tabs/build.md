@@ -51,11 +51,14 @@ Step sequence:
    from the image (~10–20 GB freed).
 4. **Select Python 3.11+** — picks the newest of `python3.13/3.12/3.11`, else
    `brew install python@3.12`; prepends its directory to `$GITHUB_PATH`.
-5. **Cache mach toolchain** — `actions/cache@v4` over `~/.mozbuild` and
-   `~/Library/Caches/ccache`, keyed on
-   `mozbuild-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mach',
-   'python/mozboot/**', 'build/moz.configure/**') }}` with a prefix
-   `restore-keys` fallback.
+5. **Restore build caches** — `actions/cache/restore@v4` over `~/.mozbuild`
+   and `~/Library/Caches/ccache`, key
+   `mozbuild-${{ runner.os }}-${{ runner.arch }}-${{ github.ref_name }}-${{ github.run_id }}`
+   (unique per run) with prefix `restore-keys`
+   `mozbuild-<os>-<arch>-<branch>-` and `mozbuild-<os>-<arch>-`. A fresh
+   key per run is what lets a *failed* run still persist its objects: the
+   save step below writes the new key, and the next run picks it up through
+   `restore-keys`.
 6. **Bootstrap build dependencies** —
    `env -u MOZCONFIG ./mach bootstrap --application-choice=browser --no-agentic-tools`.
    `MOZCONFIG` is unset here because the mozconfig is written afterwards;
@@ -68,18 +71,28 @@ Step sequence:
    `--enable-artifact-builds` is deliberately **not** used: artifact builds
    skip compiling `widget/cocoa/*.mm`, so the Touch Bar changes would not
    appear in the produced `.app` at all.
-9. **Build** — `./mach build 2>&1 | tee obj-firefox/build.log`.
-10. **Package** — `./mach package`, then `ls -lh dist`.
-11. **Archive Firefox.app** — zips `dist/Firefox.app` (falls back to
+9. **ObjC block structure self-check** — a `python3` heredoc scans every
+   `widget/cocoa/*.mm` and `*.h`, pushes `@interface`/`@protocol`/
+   `@implementation` on a stack and requires an `@end` for each, rejecting an
+   `@interface` nested inside an `@implementation`. It exits within seconds
+   and prints `file:line` for every violation (see §5).
+10. **Build** — `./mach build 2>&1 | tee obj-firefox/build.log`.
+11. **Package** — `./mach package`, then `ls -lh dist`.
+12. **Archive Firefox.app** — zips `dist/Firefox.app` (falls back to
     `Nightly.app`) to `firefox-macos-x86_64.zip` with `--symlinks`, writes a
     `.sha256`.
-12. **Upload build artifact** — `actions/upload-artifact@v4`, name
+13. **Upload build artifact** — `actions/upload-artifact@v4`, name
     `firefox-macos-x86_64-<sha>`, `if-no-files-found: error`, 30-day
     retention.
-13. **Upload failure logs** (`if: failure()`) — `build.log`, `package.log`,
+14. **Upload failure logs** (`if: failure()`) — `build.log`, `package.log`,
     `config.log` and the mozconfig, 7-day retention.
-14. **Show failure tail** (`if: failure()`) — last 200 lines of
+15. **Show failure tail** (`if: failure()`) — last 200 lines of
     `build.log` / `config.log` in the job log.
+16. **Save build caches** (`if: always()`) — `actions/cache/save@v4` with
+    the same key as the restore step, so a run that fails 3 hours into the
+    build still stores `~/.mozbuild` and the ccache directory. On a retry
+    the compiler objects are restored and only the files touched by the fix
+    are recompiled (minutes instead of hours).
 
 ## 3. Runs
 
@@ -109,8 +122,84 @@ command do not exist), `bootstrap` now infers non-interactivity from the TTY
 `--no-agentic-tools`), and `MOZCONFIG` must not be exported before the
 mozconfig file exists. Each fix is a one-line workflow change; bootstrap
 now runs to completion (rust, clang and node are fetched into `~/.mozbuild`,
-which the cache step persists for later runs).
+which the cache steps persist for later runs).
 
 ## 4. Result
 
 (filled in when the build finishes)
+
+## 5. ObjC block structure self-check (push gate)
+
+Run 47436774004 burned 3 h 18 min before the compiler rejected
+`widget/cocoa/nsTouchBar.mm`: the t3 change had put an
+`@interface nsTouchBarScrollViewState` and its `@implementation` *inside*
+the `@implementation nsTouchBar` block (the new blocks were inserted right
+after the existing header instead of after the existing `@end`). ObjC
+requires `@interface`/`@implementation`/`@protocol` blocks to be nested only
+in the file scope, in pairs with `@end`; the first symptom was
+
+```
+nsTouchBar.mm:57:1: error: missing '@end'
+nsTouchBar.mm:119:12: error: cannot declare class extension for 'nsTouchBar'
+  after class implementation
+```
+
+followed by "missing context for method declaration" for every method that
+consequently landed at file scope. The fix reorders the blocks (see commit
+`bea42240`), and this class of error must now be caught before pushing.
+
+Local push gate (same logic as the workflow step):
+
+```sh
+python3 - <<'PY'
+import pathlib, sys
+bad = []
+files = sorted(pathlib.Path('widget/cocoa').glob('*.mm')) + \
+        sorted(pathlib.Path('widget/cocoa').glob('*.h'))
+for path in files:
+    stack = []
+    for lineno, line in enumerate(path.read_text(errors='replace').splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith('//') or s.startswith('*') or s.startswith('/*'):
+            continue
+        if s.startswith('@interface') or s.startswith('@protocol') or \
+           s.startswith('@implementation'):
+            if stack and stack[-1][0] == '@implementation':
+                bad.append(f'{path}:{lineno}: {s.split()[0]} inside @implementation'
+                           f' from line {stack[-1][1]}')
+            stack.append((s.split()[0], lineno))
+        elif s.startswith('@end'):
+            if not stack:
+                bad.append(f'{path}:{lineno}: stray @end')
+            else:
+                stack.pop()
+    for kind, lineno in stack:
+        bad.append(f'{path}:{lineno}: unclosed {kind}')
+if bad:
+    print('\n'.join(bad)); sys.exit(1)
+print(f'ObjC block structure OK ({len(files)} files)')
+PY
+```
+
+Rules encoded by the check:
+
+1. `@interface`, `@protocol` and `@implementation` each own one `@end`;
+   the stack must be empty at end of file.
+2. An `@interface` (including a class extension `@interface Foo ()`) may not
+   appear while an `@implementation` is open — extensions must come before
+   the implementation.
+3. A new ObjC type introduced for the feature (`nsTouchBarScrollViewState`)
+   must be declared and implemented as separate file-scope blocks before
+   `@implementation nsTouchBar`.
+
+A quick manual review worth doing in the same breath:
+
+```sh
+grep -nE '^@(interface|implementation|protocol|end)' widget/cocoa/nsTouchBar.mm
+```
+
+and check that the line numbers appear in strictly increasing
+`@interface` → `@end` → `@implementation` → `@end` order, with no
+`@end` before the last method of the block. The CI step (workflow step 9)
+runs this check on every push, so a structural mistake costs seconds
+instead of hours.

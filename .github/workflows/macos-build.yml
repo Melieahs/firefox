@@ -90,20 +90,21 @@ jobs:
           "$selected" -c 'import sys; assert sys.version_info >= (3, 11), sys.version'
           dirname "$selected" >> "$GITHUB_PATH"
 
-      - name: Cache mach toolchain
-        uses: actions/cache@v4
+      - name: Restore build caches
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.mozbuild
             ~/Library/Caches/ccache
-          key: mozbuild-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mach', 'python/mozboot/**', 'build/moz.configure/**') }}
+          key: mozbuild-${{ runner.os }}-${{ runner.arch }}-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
+            mozbuild-${{ runner.os }}-${{ runner.arch }}-${{ github.ref_name }}-
             mozbuild-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Bootstrap build dependencies
         run: |
           set -x
-            env -u MOZCONFIG ./mach bootstrap --application-choice=browser --no-agentic-tools
+          env -u MOZCONFIG ./mach bootstrap --application-choice=browser --no-agentic-tools
 
       - name: Install ccache
         run: |
@@ -131,6 +132,41 @@ jobs:
           fi
           echo '--- mozconfig ---'
           cat mozconfig
+
+      - name: ObjC block structure self-check
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          bad = []
+          files = sorted(pathlib.Path('widget/cocoa').glob('*.mm')) + sorted(pathlib.Path('widget/cocoa').glob('*.h'))
+          for path in files:
+              stack = []
+              for lineno, line in enumerate(path.read_text(errors='replace').splitlines(), 1):
+                  s = line.strip()
+                  if not s or s.startswith('//') or s.startswith('*') or s.startswith('/*'):
+                      continue
+                  if s.startswith('@interface'):
+                      if stack and stack[-1][0] == '@implementation':
+                          bad.append(f'{path}:{lineno}: @interface nested in @implementation from line {stack[-1][1]}')
+                      stack.append(('@interface', lineno))
+                  elif s.startswith('@protocol'):
+                      stack.append(('@protocol', lineno))
+                  elif s.startswith('@implementation'):
+                      if stack and stack[-1][0] == '@implementation':
+                          bad.append(f'{path}:{lineno}: @implementation nested')
+                      stack.append(('@implementation', lineno))
+                  elif s.startswith('@end'):
+                      if not stack:
+                          bad.append(f'{path}:{lineno}: stray @end')
+                      else:
+                          stack.pop()
+              for kind, lineno in stack:
+                  bad.append(f'{path}:{lineno}: unclosed {kind}')
+          if bad:
+              print(chr(10).join(bad))
+              sys.exit(1)
+          print('ObjC block structure OK')
+          PY
 
       - name: Build
         run: |
@@ -195,3 +231,12 @@ jobs:
               tail -n 200 "$f"
             fi
           done
+
+      - name: Save build caches
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.mozbuild
+            ~/Library/Caches/ccache
+          key: mozbuild-${{ runner.os }}-${{ runner.arch }}-${{ github.ref_name }}-${{ github.run_id }}
