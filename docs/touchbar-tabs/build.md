@@ -99,7 +99,8 @@ All runs: https://github.com/Melieahs/firefox/actions/workflows/macos-build.yml
 | 47430227703 | c0ad1c86 | failed: `mach-version` is not a command (exit 1) |
 | 47432458263 | e500c4cf | failed: bootstrap does not take `--no-interactive` (exit 1) |
 | 47435028931 | 7ad0fa03 | failed: `MOZCONFIG` points at a file written later (exit 1) |
-| 47436774004 | 5f66acb8 | **bootstrap passed, building** |
+| 47436774004 | 5f66acb8 | failed at 3h18m: `nsTouchBar.mm:57: missing @end` |
+| 47463006449 | bea42240 | **rebuild after the ObjC fix (running)** |
 
 The four workflow failures came from assumptions made against an older
 mach: there is no version flag (`mach --version` and the `mach-version`
