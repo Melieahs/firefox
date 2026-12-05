@@ -15,38 +15,6 @@
 #include "nsTouchBarInputIcon.h"
 #include "nsWidgetsCID.h"
 
-@implementation nsTouchBar
-
-// Used to tie action strings to buttons.
-static char sIdentifierAssociationKey;
-
-// The default space between inputs, used where layout is not automatic.
-static const uint32_t kInputSpacing = 8;
-// The width of buttons in Apple's Share ScrollView. We use this in our
-// ScrollViews to give them a native appearance.
-static const uint32_t kScrollViewButtonWidth = 144;
-static const uint32_t kInputIconSize = 16;
-
-// The system default width for Touch Bar inputs is 128px. This is double.
-#define MAIN_BUTTON_WIDTH 256
-
-// The height of a Scroll View, matching the height of the Touch Bar.
-static const CGFloat kScrollViewHeight = 30;
-// The padding on both ends of a Scroll View.
-static const int kScrollViewPadding = 8;
-// How wide a Scroll View may be before its content has to be scrolled. Without
-// a bound, a Scroll View with many children would not leave any room for the
-// items next to it.
-static const CGFloat kScrollViewMaxWidth = 400;
-// Tab buttons are sized after their title so that as many tabs as possible fit
-// in the bar, within bounds that always leave room for a favicon and for a few
-// characters of the title.
-static const CGFloat kTabButtonMinWidth = 88;
-static const CGFloat kTabButtonMaxWidth = 200;
-// The key of the Scroll View that displays the open tabs. Its children are laid
-// out differently from the children of the other Scroll Views.
-static NSString* const kTabsScrollViewKey = @"tabs-scrollview";
-
 /**
  * The state of one Scroll View displayed by an nsTouchBar.
  *
@@ -130,6 +98,38 @@ static bool IconURIsEqual(nsIURI* aFirst, nsIURI* aSecond) {
 - (void)layoutScrollView:(nsTouchBarScrollViewState*)aState;
 
 @end
+@implementation nsTouchBar
+
+// Used to tie action strings to buttons.
+static char sIdentifierAssociationKey;
+
+// The default space between inputs, used where layout is not automatic.
+static const uint32_t kInputSpacing = 8;
+// The width of buttons in Apple's Share ScrollView. We use this in our
+// ScrollViews to give them a native appearance.
+static const uint32_t kScrollViewButtonWidth = 144;
+static const uint32_t kInputIconSize = 16;
+
+// The system default width for Touch Bar inputs is 128px. This is double.
+#define MAIN_BUTTON_WIDTH 256
+
+// The height of a Scroll View, matching the height of the Touch Bar.
+static const CGFloat kScrollViewHeight = 30;
+// The padding on both ends of a Scroll View.
+static const int kScrollViewPadding = 8;
+// How wide a Scroll View may be before its content has to be scrolled. Without
+// a bound, a Scroll View with many children would not leave any room for the
+// items next to it.
+static const CGFloat kScrollViewMaxWidth = 400;
+// Tab buttons are sized after their title so that as many tabs as possible fit
+// in the bar, within bounds that always leave room for a favicon and for a few
+// characters of the title.
+static const CGFloat kTabButtonMinWidth = 88;
+static const CGFloat kTabButtonMaxWidth = 200;
+// The key of the Scroll View that displays the open tabs. Its children are laid
+// out differently from the children of the other Scroll Views.
+static NSString* const kTabsScrollViewKey = @"tabs-scrollview";
+
 
 #pragma mark - NSTouchBarDelegate
 
